@@ -5,9 +5,30 @@ int cur_x = 0;
 int cur_y = 0;
 unsigned char theme_color = 0x0A;
 
+
+void port_word_out(unsigned short port, unsigned short data) {
+    __asm__ __volatile__("outw %0, %1" : : "a"(data), "Nd"(port));
+}
+
+unsigned short port_word_in(unsigned short port) {
+    unsigned short result;
+    __asm__ __volatile__("inw %1, %0" : "=a"(result) : "Nd"(port));
+    return result;
+}
+
+void port_long_out(unsigned short port, unsigned int data) {
+    __asm__ __volatile__("outl %0, %1" : : "a"(data), "Nd"(port));
+}
+
+unsigned int port_long_in(unsigned short port) {
+    unsigned int result;
+    __asm__ __volatile__("inl %1, %0" : "=a"(result) : "Nd"(port));
+    return result;
+}
+
 unsigned char port_byte_in(unsigned short port) {
     unsigned char result;
-    __asm__("in %%dx, %%al" : "=a" (result) : "d" (port));
+    __asm__ __volatile__("in %%dx, %%al" : "=a" (result) : "d" (port));
     return result;
 }
 
@@ -190,4 +211,81 @@ void reboot_system() {
     unsigned char good = 0x02;
     while (good & 0x02) good = port_byte_in(0x64);
     port_byte_out(0x64, 0xFE);
+}
+
+
+#define ATA_DATA       0x1F0
+#define ATA_ERROR      0x1F1
+#define ATA_SECCOUNT   0x1F2
+#define ATA_LBA0       0x1F3
+#define ATA_LBA1       0x1F4
+#define ATA_LBA2       0x1F5
+#define ATA_DRIVE      0x1F6
+#define ATA_STATUS     0x1F7
+#define ATA_COMMAND    0x1F7
+
+static inline unsigned short ata_read_word(unsigned short port) {
+    unsigned short value;
+    __asm__ volatile ("inw %1, %0" : "=a"(value) : "d"(port));
+    return value;
+}
+
+static inline void ata_write_word(unsigned short port, unsigned short value) {
+    __asm__ volatile ("outw %0, %1" : : "a"(value), "d"(port));
+}
+
+static int ata_wait(void) {
+    for (int i = 0; i < 1000000; i++) {
+        unsigned char status = port_byte_in(ATA_STATUS);
+
+        if (status & 0x01) return 0;
+        if (!(status & 0x80) && (status & 0x08)) return 1;
+    }
+    return 0;
+}
+
+int ata_read_sector(unsigned int lba, unsigned short* buffer) {
+    if (lba >= 0x10000000) return 0;
+
+    port_byte_out(ATA_DRIVE, 0xE0 | ((lba >> 24) & 0x0F));
+    port_byte_in(ATA_STATUS);
+
+    port_byte_out(ATA_SECCOUNT, 1);
+    port_byte_out(ATA_LBA0, lba & 0xFF);
+    port_byte_out(ATA_LBA1, (lba >> 8) & 0xFF);
+    port_byte_out(ATA_LBA2, (lba >> 16) & 0xFF);
+    port_byte_out(ATA_COMMAND, 0x20);
+
+    if (!ata_wait()) return 0;
+
+    for (int i = 0; i < 256; i++)
+        buffer[i] = ata_read_word(ATA_DATA);
+
+    return 1;
+}
+
+int ata_write_sector(unsigned int lba, const unsigned short* buffer) {
+    if (lba >= 0x10000000) return 0;
+
+    port_byte_out(ATA_DRIVE, 0xE0 | ((lba >> 24) & 0x0F));
+    port_byte_in(ATA_STATUS);
+
+    port_byte_out(ATA_SECCOUNT, 1);
+    port_byte_out(ATA_LBA0, lba & 0xFF);
+    port_byte_out(ATA_LBA1, (lba >> 8) & 0xFF);
+    port_byte_out(ATA_LBA2, (lba >> 16) & 0xFF);
+    port_byte_out(ATA_COMMAND, 0x30);
+
+    if (!ata_wait()) return 0;
+
+    for (int i = 0; i < 256; i++)
+        ata_write_word(ATA_DATA, buffer[i]);
+
+    port_byte_out(ATA_COMMAND, 0xE7);
+    for (int i = 0; i < 1000000; i++) {
+        unsigned char status = port_byte_in(ATA_STATUS);
+        if (status & 0x01) return 0;
+        if (!(status & 0x80)) return 1;
+    }
+    return 0;
 }

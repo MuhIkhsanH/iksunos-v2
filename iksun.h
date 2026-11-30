@@ -31,9 +31,9 @@ int str_starts_with(const char* str, const char* prefix);
 void str_copy(char* dest, const char* src);
 
 // --- Filesystem (Folder + File) ---
-#define MAX_NODES 24
+#define MAX_NODES 64
 #define MAX_NAME  32
-#define MAX_DATA  512
+#define MAX_DATA  2048
 
 void fs_init();
 void fs_ls();
@@ -42,6 +42,7 @@ void fs_cd(const char* name);
 void fs_pwd();
 void fs_print_prompt_path();
 void fs_cat(const char* name);
+int ata_write_sector(unsigned int lba, const unsigned short* buffer);
 void fs_rm(const char* name);
 void fs_rmdir(const char* name);
 void fs_mv(const char* src, const char* dst);
@@ -74,5 +75,17 @@ struct CommandEntry {
 
 void dispatch_command(const char* input);
 void print_history();
+
+int ata_read_sector(unsigned int lba, unsigned short* buffer);
+int ata_write_sector(unsigned int lba, const unsigned short* buffer);
+
+// --- Memory Management (RAM & Heap) ---
+void mem_init();
+void* kmalloc(unsigned int size);
+void kfree(void* ptr);
+unsigned int mem_get_total_kb();
+unsigned int mem_get_used_kb();
+unsigned int mem_get_free_kb();
+
 
 #endif

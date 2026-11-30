@@ -1,5 +1,8 @@
 #include "iksun.h"
 
+#define FS_MAGIC      0x494B5332  // "IKS2"
+#define FS_START_LBA  100         // Mulai di sektor 100 (aman dari bootloader & kernel)
+
 struct Node {
     int used;
     int is_dir;
@@ -12,20 +15,130 @@ struct Node {
 struct Node nodes[MAX_NODES];
 int current_dir = 0; // 0 is root '/'
 
+void fs_sync() {
+    unsigned char sector[512];
+    unsigned int lba = FS_START_LBA;
+
+    // 1. Tulis Magic Header di sektor pertama (LBA 100)
+    for (int i = 0; i < 512; i++) sector[i] = 0;
+    *(unsigned int*)sector = FS_MAGIC;
+    ata_write_sector(lba++, (const unsigned short*)sector);
+
+    // 2. Tulis seluruh array nodes[] ke sektor-sektor berikutnya
+    unsigned char* raw = (unsigned char*)nodes;
+    unsigned int total_bytes = sizeof(nodes);
+    unsigned int offset = 0;
+
+    while (offset < total_bytes) {
+        for (int i = 0; i < 512; i++) {
+            sector[i] = (offset + i < total_bytes) ? raw[offset + i] : 0;
+        }
+        ata_write_sector(lba++, (const unsigned short*)sector);
+        offset += 512;
+    }
+}
+
+int fs_load() {
+    unsigned char sector[512];
+    unsigned int lba = FS_START_LBA;
+
+    // Baca sektor header (LBA 100)
+    ata_read_sector(lba++, (unsigned short*)sector);
+    if (*(unsigned int*)sector != FS_MAGIC) {
+        return 0; // Disk belum pernah diformat iksunOS
+    }
+
+    // Muat seluruh array nodes[] dari disk ke RAM
+    unsigned char* raw = (unsigned char*)nodes;
+    unsigned int total_bytes = sizeof(nodes);
+    unsigned int offset = 0;
+
+    while (offset < total_bytes) {
+        ata_read_sector(lba++, (unsigned short*)sector);
+        for (int i = 0; i < 512 && (offset + i) < total_bytes; i++) {
+            raw[offset + i] = sector[i];
+        }
+        offset += 512;
+    }
+    return 1;
+}
+
+static int fs_find_child(int parent, const char* name) {
+    for (int i = 1; i < MAX_NODES; i++) {
+        if (nodes[i].used && nodes[i].parent_id == parent && str_equal(nodes[i].name, name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int fs_make_entry(int parent, int is_dir, const char* name, const char* content) {
+    for (int i = 1; i < MAX_NODES; i++) {
+        if (!nodes[i].used) {
+            nodes[i].used = 1;
+            nodes[i].is_dir = is_dir;
+            nodes[i].parent_id = parent;
+            str_copy(nodes[i].name, name);
+            if (!is_dir && content) {
+                str_copy(nodes[i].data, content);
+                nodes[i].size = str_len(content);
+            } else {
+                nodes[i].data[0] = '\0';
+                nodes[i].size = 0;
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void fs_go_home() {
+    int home = fs_find_child(0, "home");
+    if (home != -1) {
+        int user = fs_find_child(home, "iksun");
+        if (user != -1) {
+            current_dir = user;
+            return;
+        }
+    }
+    current_dir = 0;
+}
+
 void fs_init() {
+    if (fs_load()) {
+        fs_go_home();
+        return;
+    }
+
     for (int i = 0; i < MAX_NODES; i++) nodes[i].used = 0;
 
-    // Root directory (ID 0)
     nodes[0].used = 1;
     nodes[0].is_dir = 1;
     nodes[0].parent_id = 0;
     str_copy(nodes[0].name, "/");
 
-    // Create welcome file
-    int id = fs_open_or_create("readme.txt");
-    const char* intro = "Welcome to iksunOS!\nType 'nano readme.txt' to edit this file.\nPress Ctrl+X -> Y -> Enter to save.";
-    str_copy(nodes[id].data, intro);
-    nodes[id].size = str_len(intro);
+    // Direktori standar FHS di root '/'
+    fs_make_entry(0, 1, "bin", 0);
+    int etc_id  = fs_make_entry(0, 1, "etc", 0);
+    int home_id = fs_make_entry(0, 1, "home", 0);
+    fs_make_entry(0, 1, "root", 0);
+    fs_make_entry(0, 1, "tmp", 0);
+    fs_make_entry(0, 1, "var", 0);
+
+    // File konfigurasi sistem di /etc
+    fs_make_entry(etc_id, 0, "hostname", "iksun-pc\n");
+    fs_make_entry(etc_id, 0, "os-release", "NAME=\"iksunOS\"\nVERSION=\"0.4-modular\"\nARCH=\"i386\"\n");
+
+    // Direktori user /home/iksun beserta subfoldernya
+    int user_id = fs_make_entry(home_id, 1, "iksun", 0);
+    fs_make_entry(user_id, 1, "Documents", 0);
+    fs_make_entry(user_id, 1, "Downloads", 0);
+
+    const char* intro = "Welcome to iksunOS!\nHome directory: /home/iksun\nType 'cd /' to inspect root filesystem.\n";
+    fs_make_entry(user_id, 0, "readme.txt", intro);
+
+    fs_go_home();
+    fs_sync();
 }
 
 int find_in_current(const char* name) {
@@ -48,6 +161,7 @@ void fs_mkdir(const char* name) {
             nodes[i].parent_id = current_dir;
             str_copy(nodes[i].name, name);
             nodes[i].size = 0;
+            fs_sync();
             return;
         }
     }
@@ -55,22 +169,52 @@ void fs_mkdir(const char* name) {
 }
 
 void fs_cd(const char* name) {
-    if (str_len(name) == 0 || str_equal(name, "/")) {
-        current_dir = 0;
+    if (str_len(name) == 0 || str_equal(name, "~")) {
+        fs_go_home();
         return;
     }
-    if (str_equal(name, "..")) {
-        current_dir = nodes[current_dir].parent_id;
-        return;
+
+    int target = current_dir;
+    int i = 0;
+
+    if (name[0] == '/') {
+        target = 0;
+        i = 1;
+    } else if (name[0] == '~' && (name[1] == '/' || name[1] == '\0')) {
+        int home = fs_find_child(0, "home");
+        int user = (home != -1) ? fs_find_child(home, "iksun") : -1;
+        target = (user != -1) ? user : 0;
+        i = (name[1] == '/') ? 2 : 1;
     }
-    int id = find_in_current(name);
-    if (id == -1 || !nodes[id].is_dir) {
-        print("cd: ");
-        print(name);
-        print(": No such file or directory\n");
-        return;
+
+    char token[MAX_NAME];
+    while (name[i] != '\0') {
+        while (name[i] == '/') i++;
+        if (name[i] == '\0') break;
+
+        int t = 0;
+        while (name[i] != '\0' && name[i] != '/' && t < MAX_NAME - 1) {
+            token[t++] = name[i++];
+        }
+        token[t] = '\0';
+
+        if (str_equal(token, ".")) {
+            continue;
+        } else if (str_equal(token, "..")) {
+            target = nodes[target].parent_id;
+        } else {
+            int next = fs_find_child(target, token);
+            if (next == -1 || !nodes[next].is_dir) {
+                print("cd: ");
+                print(name);
+                print(": No such file or directory\n");
+                return;
+            }
+            target = next;
+        }
     }
-    current_dir = id;
+
+    current_dir = target;
 }
 
 void fs_pwd() {
@@ -89,11 +233,26 @@ void fs_pwd() {
 
 void fs_print_prompt_path() {
     if (current_dir == 0) {
+        print("/");
+        return;
+    }
+    int home = fs_find_child(0, "home");
+    int user = (home != -1) ? fs_find_child(home, "iksun") : -1;
+    if (user != -1 && current_dir == user) {
         print("~");
         return;
     }
+
     int path[16], depth = 0, cur = current_dir;
     while (cur != 0 && depth < 16) {
+        if (user != -1 && cur == user) {
+            print("~");
+            for (int i = depth - 1; i >= 0; i--) {
+                print("/");
+                print(nodes[path[i]].name);
+            }
+            return;
+        }
         path[depth++] = cur;
         cur = nodes[cur].parent_id;
     }
@@ -145,6 +304,7 @@ void fs_rm(const char* name) {
         return;
     }
     nodes[id].used = 0;
+    fs_sync();
 }
 
 void fs_rmdir(const char* name) {
@@ -174,6 +334,7 @@ void fs_rmdir(const char* name) {
         }
     }
     nodes[id].used = 0;
+    fs_sync();
 }
 
 int fs_open_or_create(const char* name) {
@@ -188,6 +349,7 @@ int fs_open_or_create(const char* name) {
             str_copy(nodes[i].name, name);
             nodes[i].data[0] = '\0';
             nodes[i].size = 0;
+            fs_sync();
             return i;
         }
     }
@@ -196,7 +358,10 @@ int fs_open_or_create(const char* name) {
 
 char* fs_get_data(int id) { return nodes[id].data; }
 int fs_get_size(int id) { return nodes[id].size; }
-void fs_set_size(int id, int size) { nodes[id].size = size; }
+void fs_set_size(int id, int size) {
+    nodes[id].size = size;
+    fs_sync();
+}
 
 void fs_mv(const char* src, const char* dst) {
     if (str_len(src) == 0 || str_len(dst) == 0) {
@@ -236,6 +401,7 @@ void fs_mv(const char* src, const char* dst) {
             }
         }
         nodes[sid].parent_id = target_dir;
+        fs_sync();
         return;
     }
 
@@ -255,4 +421,5 @@ void fs_mv(const char* src, const char* dst) {
         nodes[existing].used = 0;
     }
     str_copy(nodes[sid].name, dst);
+    fs_sync();
 }

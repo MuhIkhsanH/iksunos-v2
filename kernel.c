@@ -63,8 +63,11 @@ void replace_input_line(char* cmd, int* idx, const char* new_text) {
     *idx = i;
 }
 
+extern void timer_init();
+
 void main() {
     fs_init();
+    timer_init();
     clear_screen();
 
     print("==========================================\n");
@@ -72,6 +75,10 @@ void main() {
     print("   32-bit Bare Metal Operating System     \n");
     print("==========================================\n\n");
     print("Type 'help' to see available commands.\n\n");
+
+    extern int net_init();
+    extern void net_test_arp();
+    //if (net_init()) net_test_arp();
 
     char cmd[128];
     int idx = 0;

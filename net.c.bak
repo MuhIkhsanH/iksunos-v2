@@ -1,0 +1,228 @@
+extern void print(const char* str);
+extern unsigned char port_byte_in(unsigned short port);
+extern void port_byte_out(unsigned short port, unsigned char data);
+extern unsigned short port_word_in(unsigned short port);
+extern void port_word_out(unsigned short port, unsigned short data);
+extern unsigned int port_long_in(unsigned short port);
+extern void port_long_out(unsigned short port, unsigned int data);
+
+unsigned short rtl_io_base = 0;
+unsigned char rtl_mac[6];
+#define rx_buffer ((unsigned char*)0x20000)
+
+static unsigned int pci_addr(unsigned char bus, unsigned char slot, unsigned char func, unsigned char off) {
+    return 0x80000000u | ((unsigned int)bus << 16) | ((unsigned int)slot << 11)
+         | ((unsigned int)func << 8) | (off & 0xFC);
+}
+
+static unsigned int pci_read32(unsigned char bus, unsigned char slot, unsigned char func, unsigned char off) {
+    port_long_out(0xCF8, pci_addr(bus, slot, func, off));
+    return port_long_in(0xCFC);
+}
+
+static void pci_write32(unsigned char bus, unsigned char slot, unsigned char func, unsigned char off, unsigned int val) {
+    port_long_out(0xCF8, pci_addr(bus, slot, func, off));
+    port_long_out(0xCFC, val);
+}
+
+static void net_print_hex16(unsigned short v) {
+    const char* h = "0123456789ABCDEF";
+    char buf[7];
+    buf[0] = '0'; buf[1] = 'x';
+    buf[2] = h[(v >> 12) & 0xF];
+    buf[3] = h[(v >> 8) & 0xF];
+    buf[4] = h[(v >> 4) & 0xF];
+    buf[5] = h[v & 0xF];
+    buf[6] = 0;
+    print(buf);
+}
+
+static void net_print_hex8(unsigned char v) {
+    const char* h = "0123456789ABCDEF";
+    char buf[3];
+    buf[0] = h[(v >> 4) & 0xF];
+    buf[1] = h[v & 0xF];
+    buf[2] = 0;
+    print(buf);
+}
+
+int rtl8139_init() {
+    port_byte_out(rtl_io_base + 0x52, 0x00);
+
+    port_byte_out(rtl_io_base + 0x37, 0x10);
+    int timeout = 1000000;
+    while ((port_byte_in(rtl_io_base + 0x37) & 0x10) && timeout > 0) timeout--;
+    if (timeout == 0) {
+        print("RTL8139 reset timeout\n");
+        return 0;
+    }
+
+    for (int i = 0; i < 6; i++) rtl_mac[i] = port_byte_in(rtl_io_base + i);
+
+    port_long_out(rtl_io_base + 0x30, (unsigned int)rx_buffer);
+    port_word_out(rtl_io_base + 0x3C, 0x0000);
+    port_long_out(rtl_io_base + 0x44, 0x0F | (1 << 7));
+    port_byte_out(rtl_io_base + 0x37, 0x0C);
+
+    print("MAC: ");
+    for (int i = 0; i < 6; i++) {
+        net_print_hex8(rtl_mac[i]);
+        if (i < 5) print(":");
+    }
+    print("\n");
+    return 1;
+}
+
+int net_init() {
+    for (unsigned char bus = 0; bus < 8; bus++) {
+        for (unsigned char slot = 0; slot < 32; slot++) {
+            unsigned int id = pci_read32(bus, slot, 0, 0x00);
+            if (id == 0x813910EC) {
+                unsigned int bar0 = pci_read32(bus, slot, 0, 0x10);
+                rtl_io_base = (unsigned short)(bar0 & 0xFFFC);
+
+                unsigned int cmd = pci_read32(bus, slot, 0, 0x04) & 0xFFFF;
+                pci_write32(bus, slot, 0, 0x04, cmd | 0x05);
+
+                print("RTL8139 ditemukan, I/O base = ");
+                net_print_hex16(rtl_io_base);
+                print("\n");
+                return rtl8139_init();
+            }
+        }
+    }
+    print("RTL8139 tidak ditemukan\n");
+    return 0;
+}
+
+#define tx_buffer ((unsigned char*)0x30000)
+static unsigned int tx_cur = 0;
+static unsigned int rx_off = 0;
+
+int rtl8139_send(const unsigned char* data, unsigned int len) {
+    if (len > 1792) return 0;
+    for (unsigned int i = 0; i < len; i++) tx_buffer[i] = data[i];
+    while (len < 60) tx_buffer[len++] = 0;
+
+    port_long_out(rtl_io_base + 0x20 + tx_cur * 4, (unsigned int)tx_buffer);
+    port_long_out(rtl_io_base + 0x10 + tx_cur * 4, len);
+
+    int timeout = 1000000;
+    while (timeout-- > 0) {
+        if (port_long_in(rtl_io_base + 0x10 + tx_cur * 4) & (1 << 15)) break;
+    }
+    tx_cur = (tx_cur + 1) % 4;
+    return timeout > 0;
+}
+
+// Ambil satu frame dari ring buffer. Return panjang frame, 0 kalau kosong.
+unsigned int rtl8139_recv(unsigned char* out, unsigned int max) {
+    if (port_byte_in(rtl_io_base + 0x37) & 0x01) return 0;
+
+    unsigned char* hdr = rx_buffer + rx_off;
+    unsigned short status = hdr[0] | (hdr[1] << 8);
+    unsigned short len = hdr[2] | (hdr[3] << 8);
+    unsigned int n = 0;
+
+    if ((status & 0x01) && len > 4) {
+        n = len - 4;
+        if (n > max) n = max;
+        for (unsigned int i = 0; i < n; i++) out[i] = hdr[4 + i];
+    }
+
+    rx_off = (rx_off + len + 4 + 3) & ~3u;
+    rx_off %= 8192;
+    port_word_out(rtl_io_base + 0x38, (unsigned short)(rx_off - 16));
+    return n;
+}
+
+void net_test_arp() {
+    unsigned char pkt[60];
+    for (int i = 0; i < 60; i++) pkt[i] = 0;
+
+    for (int i = 0; i < 6; i++) pkt[i] = 0xFF;          // tujuan: broadcast
+    for (int i = 0; i < 6; i++) pkt[6 + i] = rtl_mac[i]; // sumber: MAC kita
+    pkt[12] = 0x08; pkt[13] = 0x06;                      // tipe: ARP
+    pkt[14] = 0x00; pkt[15] = 0x01;                      // hardware: Ethernet
+    pkt[16] = 0x08; pkt[17] = 0x00;                      // protokol: IPv4
+    pkt[18] = 6;    pkt[19] = 4;
+    pkt[20] = 0x00; pkt[21] = 0x01;                      // operasi: request
+    for (int i = 0; i < 6; i++) pkt[22 + i] = rtl_mac[i];
+    pkt[28] = 10; pkt[29] = 0; pkt[30] = 2; pkt[31] = 15; // IP kita 10.0.2.15
+    pkt[38] = 10; pkt[39] = 0; pkt[40] = 2; pkt[41] = 2;  // cari 10.0.2.2
+
+    print("Kirim ARP request ke 10.0.2.2...\n");
+    if (!rtl8139_send(pkt, 42)) {
+        print("Gagal kirim paket\n");
+        return;
+    }
+
+    unsigned char buf[1600];
+    for (int tries = 0; tries < 3000000; tries++) {
+        unsigned int n = rtl8139_recv(buf, sizeof(buf));
+        if (n >= 42 && buf[12] == 0x08 && buf[13] == 0x06 && buf[21] == 0x02) {
+            print("ARP reply! MAC gateway: ");
+            for (int i = 0; i < 6; i++) {
+                net_print_hex8(buf[22 + i]);
+                if (i < 5) print(":");
+            }
+            print("\n");
+            return;
+        }
+    }
+    print("Tidak ada balasan ARP\n");
+}
+
+static unsigned short net_checksum(const unsigned char* data, unsigned int len) {
+    unsigned int sum = 0;
+    for (unsigned int i = 0; i + 1 < len; i += 2) sum += (data[i] << 8) | data[i + 1];
+    if (len & 1) sum += data[len - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (unsigned short)(~sum);
+}
+
+// gw_mac = MAC gateway hasil ARP
+void net_ping(const unsigned char* gw_mac) {
+    unsigned char pkt[74];
+    for (int i = 0; i < 74; i++) pkt[i] = 0;
+
+    // Ethernet
+    for (int i = 0; i < 6; i++) pkt[i] = gw_mac[i];
+    for (int i = 0; i < 6; i++) pkt[6 + i] = rtl_mac[i];
+    pkt[12] = 0x08; pkt[13] = 0x00;
+
+    // IPv4 (panjang total 60 = 20 header + 40 ICMP)
+    pkt[14] = 0x45;
+    pkt[16] = 0; pkt[17] = 60;
+    pkt[18] = 0; pkt[19] = 1;
+    pkt[22] = 64;                 // TTL
+    pkt[23] = 1;                  // protokol ICMP
+    pkt[26] = 10; pkt[27] = 0; pkt[28] = 2; pkt[29] = 15;  // sumber
+    pkt[30] = 10; pkt[31] = 0; pkt[32] = 2; pkt[33] = 2;   // tujuan
+    unsigned short ipc = net_checksum(pkt + 14, 20);
+    pkt[24] = ipc >> 8; pkt[25] = ipc & 0xFF;
+
+    // ICMP echo request
+    pkt[34] = 8; pkt[35] = 0;
+    pkt[38] = 0; pkt[39] = 1;     // id
+    pkt[40] = 0; pkt[41] = 1;     // seq
+    for (int i = 0; i < 32; i++) pkt[42 + i - 0 > 73 ? 73 : 42 + i] = 'a' + (i % 26);
+    unsigned short icc = net_checksum(pkt + 34, 40);
+    pkt[36] = icc >> 8; pkt[37] = icc & 0xFF;
+
+    print("Ping 10.0.2.2...\n");
+    if (!rtl8139_send(pkt, 74)) {
+        print("Gagal kirim ping\n");
+        return;
+    }
+
+    unsigned char buf[1600];
+    for (int tries = 0; tries < 3000000; tries++) {
+        unsigned int n = rtl8139_recv(buf, sizeof(buf));
+        if (n >= 42 && buf[12] == 0x08 && buf[13] == 0x00 && buf[23] == 1 && buf[34] == 0) {
+            print("PING REPLY dari 10.0.2.2!\n");
+            return;
+        }
+    }
+    print("Tidak ada balasan ping\n");
+}
